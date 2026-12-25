@@ -185,6 +185,127 @@ function Get-ApiNextLink {
     return $null
 }
 
+function Get-ApiLogUri {
+    # Scheme, host, port and path only. The query string (for example a pagination skip token)
+    # is replaced by a marker and the fragment is dropped, so neither is printed or reported.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Uri
+    )
+
+    $parsedUri = $null
+    if ([uri]::TryCreate($Uri, [System.UriKind]::Absolute, [ref]$parsedUri)) {
+        $logUri = "{0}://{1}{2}" -f $parsedUri.Scheme, $parsedUri.Authority, $parsedUri.AbsolutePath
+        $hasQuery = -not [string]::IsNullOrEmpty($parsedUri.Query)
+    }
+    else {
+        $logUri = ($Uri -split '[?#]', 2)[0]
+        $hasQuery = $Uri.Contains('?')
+    }
+
+    if ($hasQuery) {
+        $logUri += '?[omitted]'
+    }
+
+    return $logUri
+}
+
+function Test-ApiSameOrigin {
+    # True if Uri is an absolute URI with the same scheme, host and effective port as Reference.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [uri]$Reference,
+
+        [string]$Uri
+    )
+
+    $candidate = $null
+    if ([string]::IsNullOrWhiteSpace($Uri) -or -not [uri]::TryCreate($Uri, [System.UriKind]::Absolute, [ref]$candidate)) {
+        return $false
+    }
+
+    return (
+        [string]::Equals($candidate.Scheme, $Reference.Scheme, [System.StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals($candidate.Host, $Reference.Host, [System.StringComparison]::OrdinalIgnoreCase) -and
+        $candidate.Port -eq $Reference.Port
+    )
+}
+
+function Get-ApiProviderToken {
+    # Runs the caller's access token provider once and validates its output.
+    # Returns the token, or the id and a fixed message of the failure. Provider output and
+    # error text are never returned, written or read, because they may contain secrets.
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [scriptblock]$AccessTokenProvider
+    )
+
+    $failedMessage = 'The access token provider failed. No request was sent.'
+    $invalidMessage = 'The access token provider must return exactly one non-empty string containing only the raw token, without a "Bearer " prefix or whitespace. No request was sent.'
+
+    # Set explicitly: PowerShell would otherwise resolve these names through the caller's scopes.
+    $output = @()
+    $completed = $false
+
+    try {
+        # One-pass loop: a break or continue issued by the provider stops here instead of
+        # unwinding into the retry and pagination loops of Send-ApiRequest. $completed then
+        # stays $false.
+        foreach ($null in 1) {
+            # 2>&1 keeps non-terminating provider errors out of this module's error stream.
+            $output = @(& $AccessTokenProvider 2>&1)
+            $completed = $true
+        }
+    }
+    catch [System.Management.Automation.PipelineStoppedException] {
+        throw
+    }
+    catch {
+        # The exception text may contain secrets and is deliberately not read.
+        return [pscustomobject]@{ Token = $null; FailureId = 'AccessTokenProviderFailed'; Message = $failedMessage }
+    }
+
+    if (-not $completed) {
+        return [pscustomobject]@{ Token = $null; FailureId = 'AccessTokenProviderFailed'; Message = $failedMessage }
+    }
+
+    foreach ($item in $output) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            return [pscustomobject]@{ Token = $null; FailureId = 'AccessTokenProviderFailed'; Message = $failedMessage }
+        }
+    }
+
+    if ($output.Count -ne 1) {
+        return [pscustomobject]@{ Token = $null; FailureId = 'AccessTokenProviderInvalidOutput'; Message = $invalidMessage }
+    }
+
+    $token = $output[0]
+    if (-not ($token -is [string]) -or [string]::IsNullOrWhiteSpace($token) -or $token -match '[\s\p{Cc}]') {
+        return [pscustomobject]@{ Token = $null; FailureId = 'AccessTokenProviderInvalidOutput'; Message = $invalidMessage }
+    }
+
+    return [pscustomobject]@{ Token = [string]$token; FailureId = $null; Message = $null }
+}
+
+function New-ApiErrorRecord {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [System.Exception]$Exception,
+
+        [Parameter(Mandatory)]
+        [string]$ErrorId,
+
+        [Parameter(Mandatory)]
+        [System.Management.Automation.ErrorCategory]$Category
+    )
+
+    return New-Object System.Management.Automation.ErrorRecord($Exception, $ErrorId, $Category, $null)
+}
+
 function Send-ApiRequest {
     <#
     .SYNOPSIS
@@ -203,6 +324,24 @@ function Send-ApiRequest {
 
     .PARAMETER AccessToken
         Optional bearer token. If provided, Authorization header is set to "Bearer <token>".
+        Cannot be combined with -AccessTokenProvider.
+
+    .PARAMETER AccessTokenProvider
+        Optional script block that returns the current access token. It is called before every
+        HTTP attempt (first request, each page, each retry), so long runs can pick up a
+        refreshed token. It must return exactly one non-empty string: the raw token, without
+        "Bearer " or whitespace. Named only; cannot be combined with -AccessToken or an
+        Authorization header in -AdditionalHeaders. -Uri must be an absolute http or https URI.
+
+        If the provider fails or returns invalid output, no request is sent and a terminating
+        error is raised (id AccessTokenProviderFailed or AccessTokenProviderInvalidOutput) that
+        contains no provider text. PowerShell itself still records the provider's own errors in
+        $Error and -ErrorVariable, so keep tokens out of its error messages.
+
+        Pagination links that are not absolute or point to a different scheme, host or port are
+        not followed: a non-terminating error ApiContinuationOriginRejected is written and
+        nothing is returned. Verbose output and HTTP error records show query strings as
+        "?[omitted]".
 
     .PARAMETER Body
         Optional request body.
@@ -251,6 +390,12 @@ function Send-ApiRequest {
         Send-ApiRequest -Method GET -Uri 'https://management.azure.com/subscriptions?api-version=2022-12-01' -AccessToken $token
 
     .EXAMPLE
+        $provider = { Get-CurrentAccessToken }
+        Send-ApiRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/users' -AccessTokenProvider $provider
+
+        Get-CurrentAccessToken stands for the caller's own function that returns a valid token.
+
+    .EXAMPLE
         Send-ApiRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/users' -AccessToken $token -QueryParameters @{ '$top' = 50 }
 
     .EXAMPLE
@@ -258,30 +403,77 @@ function Send-ApiRequest {
             -Body @{ name = 'item01'; enabled = $true } `
             -AdditionalHeaders @{ 'x-trace-id' = 'abc123' }
     #>
+    # Positions are explicit so that existing positional calls bind exactly as before and
+    # -AccessTokenProvider stays named only.
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory)]
+        [Parameter(Mandatory, Position = 0)]
         [ValidateSet("GET", "POST", "PATCH", "PUT", "DELETE")]
         [string]$Method,
 
-        [Parameter(Mandatory)]
+        [Parameter(Mandatory, Position = 1)]
         [string]$Uri,
 
+        [Parameter(Position = 2)]
         [string]$AccessToken,
+
+        [scriptblock]$AccessTokenProvider,
+
+        [Parameter(Position = 3)]
         [object]$Body,
+
+        [Parameter(Position = 4)]
         [int]$MaxRetries = 6,
+
+        [Parameter(Position = 5)]
         [string]$UserAgent = "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.19045; en-us) PowerShell/7.5.0",
+
+        [Parameter(Position = 6)]
         [string]$Proxy,
+
         [switch]$SkipCertificateCheck,
         [switch]$DisablePagination,
         [switch]$VerboseMode,
         [switch]$Silent,
         [switch]$RawJson,
+
+        [Parameter(Position = 7)]
         [hashtable]$QueryParameters,
+
+        [Parameter(Position = 8)]
         [hashtable]$AdditionalHeaders,
+
+        [Parameter(Position = 9)]
         [int]$JsonDepthRequest = 10,
+
+        [Parameter(Position = 10)]
         [int]$JsonDepthResponse = 10
     )
+
+    $useProvider = $PSBoundParameters.ContainsKey('AccessTokenProvider')
+
+    if ($useProvider) {
+        $conflictMessage = $null
+
+        if ($PSBoundParameters.ContainsKey('AccessToken')) {
+            $conflictMessage = 'Use either -AccessToken or -AccessTokenProvider, not both.'
+        }
+        elseif ($null -eq $AccessTokenProvider) {
+            $conflictMessage = '-AccessTokenProvider must not be null.'
+        }
+        elseif ($AdditionalHeaders) {
+            foreach ($key in $AdditionalHeaders.Keys) {
+                if ([string]::Equals([string]$key, 'Authorization', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $conflictMessage = 'Do not combine -AccessTokenProvider with an Authorization header in -AdditionalHeaders.'
+                    break
+                }
+            }
+        }
+
+        if ($conflictMessage) {
+            $PSCmdlet.ThrowTerminatingError((New-ApiErrorRecord -Exception (New-Object System.ArgumentException($conflictMessage)) -ErrorId 'AccessTokenParameterConflict' -Category InvalidArgument))
+        }
+    }
 
     $retryableStatusCodes = @(429, 500, 502, 503, 504)
     $results = New-Object 'System.Collections.Generic.List[object]'
@@ -314,6 +506,15 @@ function Send-ApiRequest {
     $currentUri = Add-ApiQueryParameters -Uri $Uri -QueryParameters $QueryParameters
     $requestMethod = $Method
     $requestBody = $Body
+
+    # Provider mode: the initial URI defines the only origin a token may be sent to.
+    $initialUri = $null
+    if ($useProvider) {
+        if (-not [uri]::TryCreate($currentUri, [System.UriKind]::Absolute, [ref]$initialUri) -or
+            $initialUri.Scheme -notin @('http', 'https')) {
+            $PSCmdlet.ThrowTerminatingError((New-ApiErrorRecord -Exception (New-Object System.ArgumentException('With -AccessTokenProvider, -Uri must be an absolute http or https URI.')) -ErrorId 'AccessTokenParameterConflict' -Category InvalidArgument))
+        }
+    }
 
     while (-not [string]::IsNullOrWhiteSpace($currentUri)) {
         $retryCount = 0
@@ -359,9 +560,24 @@ function Send-ApiRequest {
                 }
             }
 
+            # Provider mode: resolve a token for this attempt only, outside the HTTP try/catch so
+            # provider failures never reach HTTP error parsing or retries. A per-attempt copy of
+            # the headers keeps earlier tokens and the caller's hashtable untouched.
+            if ($useProvider) {
+                $resolvedToken = Get-ApiProviderToken -AccessTokenProvider $AccessTokenProvider
+                if ($resolvedToken.FailureId) {
+                    $PSCmdlet.ThrowTerminatingError((New-ApiErrorRecord -Exception (New-Object System.Security.Authentication.AuthenticationException($resolvedToken.Message)) -ErrorId $resolvedToken.FailureId -Category AuthenticationError))
+                }
+
+                $attemptHeaders = $headers.Clone()
+                $attemptHeaders['Authorization'] = "Bearer $($resolvedToken.Token)"
+                $irmParams['Headers'] = $attemptHeaders
+            }
+
             try {
                 if ($VerboseMode) {
-                    Write-Host ("[*] Request [{0}]: {1}" -f $requestMethod, $currentUri)
+                    $logUri = if ($useProvider) { Get-ApiLogUri -Uri $currentUri } else { $currentUri }
+                    Write-Host ("[*] Request [{0}]: {1}" -f $requestMethod, $logUri)
                 }
 
                 $response = Invoke-RestMethod @irmParams
@@ -398,11 +614,12 @@ function Send-ApiRequest {
 
                 $msg = "API request failed with status ${displayStatus}: $displayCode - $displayMessage"
                 $exception = New-Object System.Exception($msg)
+                $errorTarget = if ($useProvider) { Get-ApiLogUri -Uri $currentUri } else { $currentUri }
                 $errorRecord = New-Object System.Management.Automation.ErrorRecord(
                     $exception,
                     "ApiRequestFailed",
                     (Get-ApiErrorCategory -StatusCode $statusCode),
-                    $currentUri
+                    $errorTarget
                 )
                 Write-Error -ErrorRecord $errorRecord
                 return
@@ -457,8 +674,17 @@ function Send-ApiRequest {
             break
         }
 
+        # Provider mode: never send a token to another origin. The rejected link is not shown
+        # anywhere, because it may carry sensitive query parameters.
+        if ($useProvider -and -not (Test-ApiSameOrigin -Reference $initialUri -Uri $nextLink)) {
+            $originMessage = 'Pagination stopped: the next-page link is not an absolute URI with the same scheme, host and port as the initial request. No token was sent to it.'
+            Write-Error -ErrorRecord (New-ApiErrorRecord -Exception (New-Object System.Security.SecurityException($originMessage)) -ErrorId 'ApiContinuationOriginRejected' -Category SecurityError)
+            return
+        }
+
         if ($VerboseMode) {
-            Write-Host ("[*] Following pagination link: {0}" -f $nextLink)
+            $logUri = if ($useProvider) { Get-ApiLogUri -Uri $nextLink } else { $nextLink }
+            Write-Host ("[*] Following pagination link: {0}" -f $logUri)
         }
 
         $currentUri = $nextLink

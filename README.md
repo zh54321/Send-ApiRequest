@@ -29,6 +29,7 @@ Note:
 | `-Method` *(Mandatory)* | HTTP method to use (`GET`, `POST`, `PATCH`, `PUT`, `DELETE`) |
 | `-Uri` *(Mandatory)* | Absolute request URI |
 | `-AccessToken` | OAuth bearer token. If specified, the module adds `Authorization: Bearer <token>` |
+| `-AccessTokenProvider` | Script block that returns a token. It runs before every request, so it can replace a token that is about to expire. See [Access token provider](#access-token-provider) |
 | `-Body` | Request body as string, hashtable, or object. Non-string values are converted to JSON |
 | `-MaxRetries` *(Default: 6)* | Maximum retry attempts for transient API failures |
 | `-UserAgent` | Custom User-Agent header |
@@ -42,6 +43,15 @@ Note:
 | `-AdditionalHeaders` | Additional HTTP headers merged into the request |
 | `-JsonDepthRequest` *(Default: 10)* | JSON conversion depth for request body serialization |
 | `-JsonDepthResponse` *(Default: 10)* | JSON conversion depth for response serialization when using `-RawJson` |
+
+## Access token provider
+
+Use `-AccessTokenProvider` when the token might expire during a long call, for example one that fetches many pages. Instead of a token, you pass a script block that returns one. Send-ApiRequest runs it before every request, so it can check whether the token is about to expire and get a new one. See [Example 10](#example-10-get-a-fresh-token-for-every-request).
+
+- Return only the token, without `Bearer `.
+- Don't combine it with `-AccessToken` or your own `Authorization` header.
+- If the script block fails, the call stops with an error and sends no further request. Don't put tokens in its error messages, because PowerShell keeps them in `$Error`.
+- Next-page links to another server are not followed, so the token only goes to the server you called. The call writes an error instead.
 
 ## Examples
 
@@ -147,4 +157,17 @@ catch {
     Write-Host " Category             : $($err.CategoryInfo.Category)"
     Write-Host " Script Line          : $($err.InvocationInfo.Line)"
 }
+```
+
+### Example 10: **Get a fresh token for every request**
+
+```powershell
+# Get-CurrentAccessToken stands for your own function that returns a valid raw token,
+# refreshing it when needed.
+$Provider = { Get-CurrentAccessToken }
+
+$Response = Send-ApiRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/users' -AccessTokenProvider $Provider
+
+# Show data
+$Response
 ```
